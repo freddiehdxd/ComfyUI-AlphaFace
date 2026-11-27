@@ -22,7 +22,10 @@
       "mask_blur": 0.3,
       "restoration": "GPEN 512",
       "restoration_blend": 0.5,
-      "execution_provider": "CUDA"
+      "execution_provider": "CUDA",
+      "on_missing_face": "error",
+      "face_tracking": false,
+      "tracking_similarity": 0.35
     }
   },
   "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "alphaface/swap"}},

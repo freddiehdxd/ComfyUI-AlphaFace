@@ -31,7 +31,7 @@ OCCLUDERS = {"none": "none", "XSeg 1": "xseg_1", "XSeg 2": "xseg_2", "XSeg 3": "
 RESTORERS = {"none": "none", "GPEN 512": "gpen_bfr_512"}
 PROVIDERS = {"CUDA": "cuda", "TensorRT": "tensorrt", "CPU": "cpu"}
 FACE_SELECTIONS = ("first", "largest", "selected index", "all")
-
+MISSING_FACE = ("error", "pass through")
 
 
 def model_folders():
@@ -103,23 +103,83 @@ _embeddings = OrderedDict()  # (image hash, confidence, face index, provider) ->
 EMBEDDING_CACHE_SIZE = 32
 
 
-def select_faces(faces, selection, index, where):
-    """faces: (box, landmarks) pairs ordered largest to smallest."""
+def select_faces(faces, selection, index):
+    """faces: (box, landmarks) pairs ordered largest to smallest. Returns the ones the rule picks:
+    none when there is no face, or no face with the selected index."""
     if selection == "all":
         return faces
     if selection == "largest":
         return faces[:1]
     if selection == "first":  # left-most face
-        return [min(faces, key=lambda face: (face[0][0], face[0][1]))]
-    if index >= len(faces):
-        raise ValueError(f"{NODE_NAME}: face index {index} requested in {where}, but only {len(faces)} face(s) "
-                         f"were detected (indices count from 0, largest face first)")
-    return [faces[index]]
+        return [min(faces, key=lambda face: (face[0][0], face[0][1]))] if faces else []
+    return faces[index:index + 1]
 
 
-def no_face_error(where, confidence):
-    return ValueError(f"{NODE_NAME}: no face detected in {where} at detection_confidence {confidence:.2f}. "
-                      f"Use an image with a visible face, or lower detection_confidence.")
+def missing_face(faces, index, where, confidence):
+    """Why select_faces picked nothing in `where`."""
+    if not faces:
+        return (f"{NODE_NAME}: no face detected in {where} at detection_confidence {confidence:.2f}. "
+                f"Use an image with a visible face, or lower detection_confidence.")
+    return (f"{NODE_NAME}: face index {index} requested in {where}, but only {len(faces)} face(s) "
+            f"were detected (indices count from 0, largest face first).")
+
+
+class PersonTracker:
+    """Follows one person through a batch by face identity (cosine similarity of ArcFace vectors).
+
+    A face is that person when it is similar enough to the face the track started on, or to the
+    last face matched. The first link finds the person again after a cut or an absence; the
+    second keeps a head that turns away gradually, whose similarity to the starting face fades."""
+
+    def __init__(self, threshold):
+        self.threshold = threshold
+        self.anchor = self.latest = None
+        self.best = None  # highest similarity seen by the last find(), for error messages
+
+    @staticmethod
+    def _unit(embedding):
+        vector = np.asarray(embedding, np.float64).reshape(-1)
+        return vector / max(np.linalg.norm(vector), 1e-12)
+
+    @property
+    def started(self):
+        return self.anchor is not None
+
+    def start(self, embedding):
+        self.anchor = self.latest = self._unit(embedding)
+
+    def find(self, embeddings):
+        """Index of the tracked person among `embeddings`, or None when they are not there."""
+        units = [self._unit(embedding) for embedding in embeddings]
+        scores = [max(float(unit @ self.anchor), float(unit @ self.latest)) for unit in units]
+        match = int(np.argmax(scores))
+        self.best = scores[match]
+        if self.best < self.threshold:
+            return None
+        self.latest = units[match]
+        return match
+
+
+def choose_target_faces(pipeline, frame, faces, selection, index, tracker, where, confidence):
+    """The target faces to swap in one frame, and the reason when there are none: (faces, reason).
+
+    Without a tracker the selection rule is applied to every frame on its own. With one, the
+    rule picks a person in the first frame where it finds a face, and later frames swap
+    whichever face is that person."""
+    if tracker is None or not tracker.started:
+        chosen = select_faces(faces, selection, index)
+        if not chosen:
+            return [], missing_face(faces, index, where, confidence)
+        if tracker is not None:
+            tracker.start(pipeline.embedding(frame, chosen[0][1]))
+        return chosen, None
+    if not faces:
+        return [], missing_face(faces, index, where, confidence)
+    match = tracker.find([pipeline.embedding(frame, landmark_5) for _, landmark_5 in faces])
+    if match is None:
+        return [], (f"{NODE_NAME}: the tracked face was not found in {where}: the closest of {len(faces)} face(s) "
+                    f"has similarity {tracker.best:.2f}, below tracking_similarity {tracker.threshold:.2f}.")
+    return [faces[match]], None
 
 
 class AlphaFaceFaceSwap:
@@ -152,11 +212,16 @@ class AlphaFaceFaceSwap:
             "restoration": (list(RESTORERS), {"default": "GPEN 512", "tooltip": "Face restorer applied to the swapped face only."}),
             "restoration_blend": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Strength of the restored face. 0 turns it off."}),
             "execution_provider": (list(PROVIDERS), {"default": "CUDA", "tooltip": "Where the ONNX models run. Never falls back silently: an unavailable provider is an error."}),
+        }, "optional": {  # optional so API graphs written before these existed keep running
+            "on_missing_face": (list(MISSING_FACE), {"default": "error", "tooltip": "A target image where the face to swap is not found: stop with an error, or pass that image through unchanged with an empty mask (for video)."}),
+            "face_tracking": ("BOOLEAN", {"default": False, "tooltip": "For batches (video): apply face_selection once, in the first image that has a face, then follow that same person through the rest of the batch. No effect when face_selection is 'all'."}),
+            "tracking_similarity": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "face_tracking: how alike (0-1) a face must be to count as the tracked person. Raise it if someone else gets swapped, lower it if the person is missed."}),
         }}
 
     def swap(self, source_image, target_image, enabled, swapper, pixel_boost, detector, detection_confidence, landmarks,
              source_face_index, target_face_index, face_selection, mask_type, occluder, mask_erode, mask_feather,
-             mask_blur, restoration, restoration_blend, execution_provider):
+             mask_blur, restoration, restoration_blend, execution_provider,
+             on_missing_face="error", face_tracking=False, tracking_similarity=0.35):
         batch, height, width = target_image.shape[:3]
         if not enabled:
             return (target_image, torch.zeros((batch, height, width), dtype=torch.float32))
@@ -192,10 +257,10 @@ class AlphaFaceFaceSwap:
                     _embeddings.move_to_end(key)
                 else:
                     faces = pipeline.detect_faces(frame, detection_confidence)
-                    if not faces:
-                        raise no_face_error(where, detection_confidence)
-                    _, landmark_5 = select_faces(faces, "selected index", source_face_index, where)[0]
-                    _embeddings[key] = pipeline.embedding(frame, landmark_5)
+                    chosen = select_faces(faces, "selected index", source_face_index)
+                    if not chosen:
+                        raise ValueError(missing_face(faces, source_face_index, where, detection_confidence))
+                    _embeddings[key] = pipeline.embedding(frame, chosen[0][1])
                     while len(_embeddings) > EMBEDDING_CACHE_SIZE:
                         _embeddings.popitem(last=False)
                 local[index] = _embeddings[key]
@@ -206,21 +271,33 @@ class AlphaFaceFaceSwap:
         masks = torch.zeros((batch, height, width), dtype=torch.float32)
         if target_image.shape[-1] > 3:  # keep the target's alpha channel
             images[..., 3:] = target_image[..., 3:]
+        tracker = PersonTracker(tracking_similarity) if face_tracking and face_selection != "all" else None
+        unswapped = []  # batch indices passed through because the face was not found
         for index in range(batch):
             comfy.model_management.throw_exception_if_processing_interrupted()
             where = "target_image" if batch == 1 else f"target_image (batch index {index})"
             embedding = source_embedding(0 if sources == 1 else index)
             frame = to_frame(target_image[index])
             faces = pipeline.detect_faces(frame, detection_confidence)
-            if not faces:
-                raise no_face_error(where, detection_confidence)
-            mask = masks[index].numpy()  # a view: writes land in the output tensor
-            for _, landmark_5 in select_faces(faces, face_selection, target_face_index, where):
-                frame, face_mask = pipeline.swap(frame, landmark_5, embedding, options, return_mask=True)
-                np.maximum(mask, face_mask, out=mask)
-            write_image(images, index, frame)
+            chosen, reason = choose_target_faces(pipeline, frame, faces, face_selection, target_face_index,
+                                                 tracker, where, detection_confidence)
+            if chosen:
+                mask = masks[index].numpy()  # a view: writes land in the output tensor
+                for _, landmark_5 in chosen:
+                    frame, face_mask = pipeline.swap(frame, landmark_5, embedding, options, return_mask=True)
+                    np.maximum(mask, face_mask, out=mask)
+                write_image(images, index, frame)
+            elif on_missing_face == "pass through":
+                images[index, ..., :3] = target_image[index, ..., :3]  # the original pixels, not an 8-bit round trip
+                unswapped.append(index)
+            else:
+                raise ValueError(f"{reason} To leave such images unswapped instead, set on_missing_face to 'pass through'.")
             progress.update(1)
 
+        if unswapped:
+            listed = ", ".join(str(index) for index in unswapped[:20]) + (", ..." if len(unswapped) > 20 else "")
+            log.warning("%s: face not found in %d of %d image(s), passed through unswapped (batch index %s)",
+                        NODE_NAME, len(unswapped), batch, listed)
         log.info("%s: %d frame(s), %.1f ms/frame on %s", NODE_NAME, batch,
                  (time.perf_counter() - start) * 1000 / batch, pipeline.providers[0])
         return (images, masks)

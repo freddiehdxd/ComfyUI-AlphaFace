@@ -88,6 +88,11 @@ If a file is missing, the node stops with an error that names the file, the fold
 | `restoration` | GPEN 512 | Face restorer run on the swapped face. It is blended only where the swap mask wrote pixels. |
 | `restoration_blend` | 0.50 | Strength of the restored face (0–1). 0 skips restoration. |
 | `execution_provider` | CUDA | CUDA, TensorRT or CPU. |
+| `on_missing_face` | error | What to do with a target image where the face to swap is not found. `error` stops the run and names the image. `pass through` returns that image unchanged with an empty mask. |
+| `face_tracking` | off | For batches: apply `face_selection` once, in the first image that has a face, then follow that same person through the rest of the batch. No effect when `face_selection` is `all`. |
+| `tracking_similarity` | 0.35 | With `face_tracking`: how alike (0–1) a face must be to count as the tracked person. Raise it if someone else gets swapped, lower it if the person is missed. |
+
+The last three are optional inputs: an API graph that does not send them gets the defaults, which is the behaviour the node had before they existed.
 
 ## Outputs
 
@@ -96,10 +101,25 @@ If a file is missing, the node stops with an error that names the file, the fold
 | `IMAGE` | The swapped image(s), same batch size and resolution as `target_image`. An alpha channel on the target is passed through. |
 | `MASK` | The compositing mask per image: 1 where the swapped face fully replaced the target, 0 where the target is untouched. |
 
+## Video
+
+The node swaps a batch one image at a time, so a video is a batch of frames: connect a video loader (for example VideoHelperSuite's Load Video) to `target_image` and send `IMAGE` to a video writer. Two settings matter for video:
+
+- **`on_missing_face` = `pass through`.** Frames without a face (a cutaway, a head turned away, a face the detector misses) are returned unchanged instead of stopping the run. The node logs which batch indices it passed through, and their mask is empty.
+- **`face_tracking` = on**, when more than one person appears. Without it, `face_selection` is applied to every frame on its own, and "largest" or "selected index" can land on a different person from one frame to the next as people move. With it, the rule picks a person once and the node follows that person by face identity: it compares each face's ArcFace vector with the face it started on and with the last face it matched, and swaps the best match if its similarity reaches `tracking_similarity`. A frame where the person is not found is handled by `on_missing_face`.
+
+Limits to know about:
+
+- Tracking starts over with every execution. If a long video is fed in chunks, each chunk picks its person again from its own first frame.
+- The person is recognised by identity, not position. After a cut to a very different view of the same person (a full profile, heavy occlusion) the similarity can fall below `tracking_similarity`, and those frames are treated as "face not found" until a more familiar view returns.
+- Frames are swapped independently: there is no smoothing of landmarks or masks between frames.
+- The whole batch is held in RAM as float tensors (input, output and mask): about 60 MB per 1080p frame. Load long videos in chunks.
+- Tracking adds one ArcFace run per detected face per frame. On CUDA with two faces in frame that measured under 1 ms per frame.
+
 ## Behaviour to know about
 
-- **No face is an error.** If no face reaches `detection_confidence` in the source, or in any target image, the node raises an error that says which input and which batch index. It never returns an unswapped frame silently. For video batches with face-free frames, filter those frames before the node.
-- **Face indices** count from the largest face. Asking for an index that does not exist is an error.
+- **A missing face is an error by default.** If no face reaches `detection_confidence` in the source, or in any target image, the node raises an error that says which input and which batch index. With `on_missing_face` = `pass through`, target images are returned unchanged instead; a source without a face is always an error.
+- **Face indices** count from the largest face. Asking for an index that does not exist is treated like a missing face.
 - **Execution provider is strict.** If the chosen provider cannot be loaded the node raises an error instead of falling back. A few operators inside the XSeg models have no CUDA kernel in onnxruntime and always run on the CPU; that is inside a CUDA session and is not a fallback of the node.
 - **TensorRT** is not shipped with the node: it needs a TensorRT install that onnxruntime can find on the system path. It was tested with TensorRT 10.13.3 under onnxruntime-gpu 1.23.2. It builds an engine per model on first use and caches it in `<models folder>/trt_cache`. On the test machine the first execution took about 3.5 minutes; with the cache in place a fresh start took 9 seconds. Engines are tied to the TensorRT version and GPU, so they are rebuilt on another machine. Its output is close to, but not bit-identical with, CUDA.
 - **The API pauses while models load.** ComfyUI's HTTP server does not answer while onnxruntime creates a session. That is a few seconds on CUDA the first time each model is used, and minutes for a first TensorRT build, so API clients need a generous timeout on their first call.
@@ -123,6 +143,12 @@ The node was run through the ComfyUI API and compared with the same pipeline run
 | VRAM, default settings, CUDA | 5.0–6.0 GB added to the ComfyUI process over three runs (standalone process: 5.4 GB) |
 
 The node's extra 24 ms per frame over the bare pipeline is the conversion between ComfyUI's float tensors and the 8-bit frames the pipeline works on.
+
+The batch logic (`on_missing_face`, `face_tracking`) has unit tests that replace the ONNX pipeline with a stand-in, so they need no GPU, model files or ComfyUI, only the packages in `requirements.txt` and PyTorch:
+
+```
+python -m unittest discover -s tests -v
+```
 
 ## Using it through the API
 
