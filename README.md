@@ -19,7 +19,12 @@ The inference code is `alphaface_engine.py`, a self-contained ONNX pipeline with
    ```
 
    For the portable build use `python_embeded\python.exe -m pip ...`. On a machine without an NVIDIA GPU install `onnxruntime` instead of `onnxruntime-gpu` and set `execution_provider` to `CPU`.
-3. Download the models (next section) into `ComfyUI/models/alphaface/`.
+3. Download the models into `ComfyUI/models/alphaface/`:
+
+   ```
+   python ComfyUI/custom_nodes/ComfyUI-AlphaFace/download_models.py
+   ```
+
 4. Restart ComfyUI. The node appears under **AlphaFace**.
 
 To keep the models somewhere else, add an `alphaface:` entry to ComfyUI's `extra_model_paths.yaml`:
@@ -45,15 +50,18 @@ All files are published by FaceFusion on Hugging Face. Put them, unrenamed, in `
 | `xseg_3.onnx` | `facefusion/models-3.2.0` | 70 MB | `occluder` = XSeg 3 or combined | `e99b694c` |
 | `gpen_bfr_512.onnx` | `facefusion/models-3.0.0` | 284 MB | `restoration` = GPEN 512 | `30505711` |
 
-The download URL for each file is `https://huggingface.co/<repository>/resolve/main/<file>`. With the default settings you need the four "always" files plus `bisenet_resnet_34.onnx`, `xseg_1.onnx` and `gpen_bfr_512.onnx`.
+`download_models.py` fetches them for you. It needs only the Python standard library, so ComfyUI's embedded Python works too (`python_embeded\python.exe` on the portable build):
 
-PowerShell, run from the ComfyUI folder:
+| Command | What it does |
+|---|---|
+| `python download_models.py` | Downloads the seven files the default settings need (about 1.2 GB). |
+| `python download_models.py --all` | Also downloads `xseg_2.onnx` and `xseg_3.onnx` (about 1.4 GB in total). |
+| `python download_models.py --check` | Verifies the files already present and downloads nothing. |
+| `python download_models.py --dir PATH` | Uses another folder, for example one listed in `extra_model_paths.yaml`. |
 
-```powershell
-$dir = "models\alphaface"; New-Item -ItemType Directory -Force $dir | Out-Null
-$files = @{ "alphaface_256"="models-3.9.0"; "hrffa"="models-3.9.0"; "arcface_w600k_r50"="models-3.0.0"; "yoloface_8n"="models-3.0.0"; "bisenet_resnet_34"="models-3.0.0"; "gpen_bfr_512"="models-3.0.0"; "xseg_1"="models-3.1.0"; "xseg_2"="models-3.1.0"; "xseg_3"="models-3.2.0" }
-foreach ($f in $files.Keys) { curl.exe -L --fail -o "$dir\$f.onnx" "https://huggingface.co/facefusion/$($files[$f])/resolve/main/$f.onnx" }
-```
+Files that are already present and pass their checksum are skipped, an interrupted download resumes where it stopped, and every file is checked against its published CRC32.
+
+To download by hand instead, the URL for each file is `https://huggingface.co/<repository>/resolve/main/<file>`. With the default settings you need the four "always" files plus `bisenet_resnet_34.onnx`, `xseg_1.onnx` and `gpen_bfr_512.onnx`.
 
 If a file is missing, the node stops with an error that names the file, the folder it looked in and the URL to fetch it from.
 

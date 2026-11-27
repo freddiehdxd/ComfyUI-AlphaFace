@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from . import alphaface_engine as engine
+from .download_models import model_url
 
 log = logging.getLogger("AlphaFace")
 
@@ -31,13 +32,6 @@ RESTORERS = {"none": "none", "GPEN 512": "gpen_bfr_512"}
 PROVIDERS = {"CUDA": "cuda", "TensorRT": "tensorrt", "CPU": "cpu"}
 FACE_SELECTIONS = ("first", "largest", "selected index", "all")
 
-# Where each model file is published (https://huggingface.co/facefusion/<repo>).
-MODEL_REPOS = {
-    "alphaface_256": "models-3.9.0", "hrffa": "models-3.9.0",
-    "arcface_w600k_r50": "models-3.0.0", "yoloface_8n": "models-3.0.0",
-    "bisenet_resnet_34": "models-3.0.0", "gpen_bfr_512": "models-3.0.0",
-    "xseg_1": "models-3.1.0", "xseg_2": "models-3.1.0", "xseg_3": "models-3.2.0",
-}
 
 
 def model_folders():
@@ -53,9 +47,10 @@ def require_models(names):
     folders = model_folders()
     missing = [name for name in names if not any(os.path.isfile(os.path.join(folder, f"{name}.onnx")) for folder in folders)]
     if missing:
-        wanted = "\n".join(f"  {name}.onnx  <-  https://huggingface.co/facefusion/{MODEL_REPOS[name]}/resolve/main/{name}.onnx"
-                           for name in missing)
-        raise FileNotFoundError(f"{NODE_NAME}: missing model file(s). Download them into {folders[-1]}:\n{wanted}\n"
+        wanted = "\n".join(f"  {name}.onnx  <-  {model_url(name)}" for name in missing)
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "download_models.py")
+        raise FileNotFoundError(f"{NODE_NAME}: missing model file(s). Run `python \"{script}\" --all` to fetch them, "
+                                f"or download them by hand into {folders[-1]}:\n{wanted}\n"
                                 f"Searched: {', '.join(folders)}")
 
 
