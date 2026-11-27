@@ -1,0 +1,160 @@
+# ComfyUI-AlphaFace
+
+A single ComfyUI node, **AlphaFace Face Swap**, that puts the face from one image onto another using the AlphaFace 256 ONNX model. It runs on onnxruntime only: ReActor, FaceFusion and InsightFace are not required.
+
+The inference code is `alphaface_engine.py`, a self-contained ONNX pipeline with no ComfyUI or PyTorch dependency; `nodes.py` is a thin adapter around it.
+
+## Install
+
+1. Clone this repository into `ComfyUI/custom_nodes/`:
+
+   ```
+   git clone https://github.com/freddiehdxd/ComfyUI-AlphaFace ComfyUI/custom_nodes/ComfyUI-AlphaFace
+   ```
+
+2. Install the Python packages into the Python that runs ComfyUI. Most ComfyUI installs already have all three:
+
+   ```
+   python -m pip install -r ComfyUI/custom_nodes/ComfyUI-AlphaFace/requirements.txt
+   ```
+
+   For the portable build use `python_embeded\python.exe -m pip ...`. On a machine without an NVIDIA GPU install `onnxruntime` instead of `onnxruntime-gpu` and set `execution_provider` to `CPU`.
+3. Download the models (next section) into `ComfyUI/models/alphaface/`.
+4. Restart ComfyUI. The node appears under **AlphaFace**.
+
+To keep the models somewhere else, add an `alphaface:` entry to ComfyUI's `extra_model_paths.yaml`:
+
+```yaml
+my_models:
+  alphaface: D:/models/alphaface
+```
+
+## Models
+
+All files are published by FaceFusion on Hugging Face. Put them, unrenamed, in `ComfyUI/models/alphaface/`.
+
+| File | Repository | Size | Needed for | CRC32 |
+|---|---|---|---|---|
+| `alphaface_256.onnx` | `facefusion/models-3.9.0` | 556 MB | always (swapper) | `e73fddf3` |
+| `hrffa.onnx` | `facefusion/models-3.9.0` | 36 MB | always (landmarks) | `e3cb23a5` |
+| `arcface_w600k_r50.onnx` | `facefusion/models-3.0.0` | 174 MB | always (source identity) | `1f5fefb8` |
+| `yoloface_8n.onnx` | `facefusion/models-3.0.0` | 13 MB | always (face detector) | `f9a0382f` |
+| `bisenet_resnet_34.onnx` | `facefusion/models-3.0.0` | 94 MB | `mask_type` = semantic | `35d17a50` |
+| `xseg_1.onnx` | `facefusion/models-3.1.0` | 70 MB | `occluder` = XSeg 1 or combined | `f207afe3` |
+| `xseg_2.onnx` | `facefusion/models-3.1.0` | 70 MB | `occluder` = XSeg 2 or combined | `1cae7137` |
+| `xseg_3.onnx` | `facefusion/models-3.2.0` | 70 MB | `occluder` = XSeg 3 or combined | `e99b694c` |
+| `gpen_bfr_512.onnx` | `facefusion/models-3.0.0` | 284 MB | `restoration` = GPEN 512 | `30505711` |
+
+The download URL for each file is `https://huggingface.co/<repository>/resolve/main/<file>`. With the default settings you need the four "always" files plus `bisenet_resnet_34.onnx`, `xseg_1.onnx` and `gpen_bfr_512.onnx`.
+
+PowerShell, run from the ComfyUI folder:
+
+```powershell
+$dir = "models\alphaface"; New-Item -ItemType Directory -Force $dir | Out-Null
+$files = @{ "alphaface_256"="models-3.9.0"; "hrffa"="models-3.9.0"; "arcface_w600k_r50"="models-3.0.0"; "yoloface_8n"="models-3.0.0"; "bisenet_resnet_34"="models-3.0.0"; "gpen_bfr_512"="models-3.0.0"; "xseg_1"="models-3.1.0"; "xseg_2"="models-3.1.0"; "xseg_3"="models-3.2.0" }
+foreach ($f in $files.Keys) { curl.exe -L --fail -o "$dir\$f.onnx" "https://huggingface.co/facefusion/$($files[$f])/resolve/main/$f.onnx" }
+```
+
+If a file is missing, the node stops with an error that names the file, the folder it looked in and the URL to fetch it from.
+
+## Inputs
+
+| Input | Default | Meaning |
+|---|---|---|
+| `source_image` | – | Face reference. One image, or a batch with exactly one image per target image. |
+| `target_image` | – | Image or batch that receives the face. |
+| `enabled` | true | Off: the target passes through untouched and the mask is empty. |
+| `swapper` | AlphaFace 256 | Swap model. |
+| `pixel_boost` | 256 | Crop resolution fed through the 256 px swapper. 512 runs four interleaved sub-grids: roughly twice the time for little visible gain. |
+| `detector` | YOLOFace 8n | Face detector. |
+| `detection_confidence` | 0.50 | Minimum detector score (0–1) for a face to count. |
+| `landmarks` | HRFFA | 68-point landmark model used for alignment. |
+| `source_face_index` | 0 | Which face of the source to use. Faces are counted from the largest. |
+| `target_face_index` | 0 | Which target face to swap when `face_selection` is `selected index`. Counted from the largest. |
+| `face_selection` | selected index | `first` = left-most face, `largest`, `selected index`, or `all` faces in the target. |
+| `mask_type` | semantic | `semantic` replaces only visible face skin and features, so hair, ears, clothing, background and anything in front of the face keep their original pixels. `box` is a soft square blend. |
+| `occluder` | XSeg 1 | Occlusion model used by the semantic mask: none, XSeg 1, XSeg 2, XSeg 3, or combined (all three, slower). |
+| `mask_erode` | 2 | Semantic mask: shrink radius, in px at 256 px crop scale. |
+| `mask_feather` | 4 | Semantic mask: inward feather, in px at 256 px crop scale. Feathering never extends outside the eroded face region. |
+| `mask_blur` | 0.30 | Edge blur of the box mask, as a fraction of half the crop. Also bounds the restoration crop. |
+| `restoration` | GPEN 512 | Face restorer run on the swapped face. It is blended only where the swap mask wrote pixels. |
+| `restoration_blend` | 0.50 | Strength of the restored face (0–1). 0 skips restoration. |
+| `execution_provider` | CUDA | CUDA, TensorRT or CPU. |
+
+## Outputs
+
+| Output | Meaning |
+|---|---|
+| `IMAGE` | The swapped image(s), same batch size and resolution as `target_image`. An alpha channel on the target is passed through. |
+| `MASK` | The compositing mask per image: 1 where the swapped face fully replaced the target, 0 where the target is untouched. |
+
+## Behaviour to know about
+
+- **No face is an error.** If no face reaches `detection_confidence` in the source, or in any target image, the node raises an error that says which input and which batch index. It never returns an unswapped frame silently. For video batches with face-free frames, filter those frames before the node.
+- **Face indices** count from the largest face. Asking for an index that does not exist is an error.
+- **Execution provider is strict.** If the chosen provider cannot be loaded the node raises an error instead of falling back. A few operators inside the XSeg models have no CUDA kernel in onnxruntime and always run on the CPU; that is inside a CUDA session and is not a fallback of the node.
+- **TensorRT** builds an engine per model on first use and caches it in `<models folder>/trt_cache`. On the test machine the first execution took about 3.5 minutes; with the cache in place a fresh start took 9 seconds. Its output is close to, but not bit-identical with, CUDA.
+- **The API pauses while models load.** ComfyUI's HTTP server does not answer while onnxruntime creates a session. That is a few seconds on CUDA the first time each model is used, and minutes for a first TensorRT build, so API clients need a generous timeout on their first call.
+- **Models stay loaded.** ONNX sessions are created once per execution provider and kept for the life of the ComfyUI process. Their VRAM is held by onnxruntime, outside ComfyUI's model manager, so "unload models" in ComfyUI does not free it; restart ComfyUI to release it. Switching `execution_provider` loads a second set of sessions next to the first.
+- **Images stay on the CPU.** ComfyUI hands the node CPU tensors; each frame is converted to 8-bit once, run through the pipeline, and written back once into a preallocated output batch. The only GPU transfers are onnxruntime's own model inputs and outputs.
+- **The source face is cached.** The source's identity vector is cached by image content, so a source that stays the same across executions is detected and embedded once.
+- **Reproducibility.** The same inputs give the same pixels in the same environment, apart from a possible 1-level (1/255) flicker in GPEN's output between process launches. Results depend slightly on which CUDA/cuDNN libraries onnxruntime ends up using: inside ComfyUI it uses PyTorch's, and a different onnxruntime or CUDA version shifts the landmark estimate by a few hundredths of a pixel. That changes edge pixels by a few levels with no visible difference.
+
+## Validation and performance
+
+The node was run through the ComfyUI API and compared with the same pipeline run standalone, outside ComfyUI. Measured on an RTX 5090 with ComfyUI 0.44, onnxruntime-gpu 1.23.2 and PyTorch 2.14 (CUDA 13), on 1.6-megapixel targets with one face:
+
+| Check | Result |
+|---|---|
+| Node vs standalone on the same ONNX sessions, 8 setting/selection cases | bit-identical images and masks |
+| Node via API vs standalone in a separate process with the same libraries, 36 image pairs | identical, except a 1-level difference on a few hundred pixels where GPEN is used |
+| Node vs standalone under a different onnxruntime (1.32, CUDA 13 wheels) | up to 32 levels on edge pixels, image PSNR 57.8 dB or better |
+| Latency, default settings, CUDA | 194 ms per frame (standalone pipeline in the same environment: 170 ms) |
+| Latency, default settings, TensorRT | 164 ms per frame |
+| Latency, default settings, CPU | about 1.3 s per frame |
+| VRAM, default settings, CUDA | 5.0–6.0 GB added to the ComfyUI process over three runs (standalone process: 5.4 GB) |
+
+The node's extra 24 ms per frame over the bare pipeline is the conversion between ComfyUI's float tensors and the 8-bit frames the pipeline works on.
+
+## Using it through the API
+
+`examples/alphaface_api_workflow.json` is a ready-to-post graph (load two images, swap, save image and mask). Upload the images with `POST /upload/image`, then:
+
+```
+POST /prompt
+{"prompt": <contents of alphaface_api_workflow.json>, "client_id": "any-string"}
+```
+
+Poll `GET /history/<prompt_id>` for the result. Errors (missing model, no face, unavailable provider) come back in the history entry as `execution_error` with the message in `exception_message`. The node needs no browser session or front-end extension.
+
+## Consent and acceptable use
+
+Face swapping creates images of people doing or wearing things they did not. Before using this node on a real person's face:
+
+- Get that person's informed consent for the specific use, and keep a record of it. This applies to both the source face and the person in the target image.
+- Do not create sexual, intimate, defamatory, harassing or deceptive content of real people. Do not use it on images of minors.
+- Label swapped images as synthetic wherever they could be mistaken for real, and follow the disclosure, likeness and biometric-data laws that apply where you and your users are.
+- If you expose this node behind a website or API, you are responsible for collecting consent from your users, for moderation, and for honouring removal requests.
+
+The node does not check any of this for you.
+
+## Licensing and commercial use
+
+The code in this repository is MIT-licensed (see `LICENSE`). **The model weights are separate works with their own terms, and several are not licensed for commercial use.** As listed in FaceFusion's model metadata at the time of writing:
+
+| Model | Origin | Licence listed |
+|---|---|---|
+| `alphaface_256` | AlphaFace | Non-Commercial |
+| `arcface_w600k_r50` | InsightFace | Non-Commercial |
+| `gpen_bfr_512` | yangxy (GPEN) | Non-Commercial |
+| `yoloface_8n` | derronqi | GPL-3.0 |
+| `xseg_1`, `xseg_2`, `xseg_3` | DeepFaceLab | GPL-3.0 |
+| `hrffa` | PINTO0309 | MIT |
+| `bisenet_resnet_34` | yakhyo | MIT |
+
+The swapper and the identity model are both required and both listed as non-commercial, so **a paid product or service cannot use this node as-is without separate licences from those rights holders.** Verify each licence with its upstream source and take legal advice before any commercial deployment; this table is a summary, not legal advice.
+
+## Acknowledgements
+
+- [AlphaFace](https://github.com/andrewyu90/Alphaface_Official) by Yu et al. ("AlphaFace: High Fidelity and Real-time Face Swapper Robust to Facial Pose", arXiv:2601.16429) for the swap model.
+- [FaceFusion](https://github.com/facefusion/facefusion) for publishing the ONNX models used here. The alignment templates, pixel-boost scheme and model pre/post-processing follow FaceFusion's conventions so that those models behave as intended.

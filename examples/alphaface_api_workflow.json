@@ -1,0 +1,31 @@
+{
+  "1": {"class_type": "LoadImage", "inputs": {"image": "target.png"}},
+  "2": {"class_type": "LoadImage", "inputs": {"image": "source_face.png"}},
+  "3": {
+    "class_type": "AlphaFaceFaceSwap",
+    "inputs": {
+      "source_image": ["2", 0],
+      "target_image": ["1", 0],
+      "enabled": true,
+      "swapper": "AlphaFace 256",
+      "pixel_boost": "256",
+      "detector": "YOLOFace 8n",
+      "detection_confidence": 0.5,
+      "landmarks": "HRFFA",
+      "source_face_index": 0,
+      "target_face_index": 0,
+      "face_selection": "selected index",
+      "mask_type": "semantic",
+      "occluder": "XSeg 1",
+      "mask_erode": 2.0,
+      "mask_feather": 4.0,
+      "mask_blur": 0.3,
+      "restoration": "GPEN 512",
+      "restoration_blend": 0.5,
+      "execution_provider": "CUDA"
+    }
+  },
+  "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "alphaface/swap"}},
+  "5": {"class_type": "MaskToImage", "inputs": {"mask": ["3", 1]}},
+  "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "alphaface/mask"}}
+}
