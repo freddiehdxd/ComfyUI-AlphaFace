@@ -101,7 +101,7 @@ If a file is missing, the node stops with an error that names the file, the fold
 - **No face is an error.** If no face reaches `detection_confidence` in the source, or in any target image, the node raises an error that says which input and which batch index. It never returns an unswapped frame silently. For video batches with face-free frames, filter those frames before the node.
 - **Face indices** count from the largest face. Asking for an index that does not exist is an error.
 - **Execution provider is strict.** If the chosen provider cannot be loaded the node raises an error instead of falling back. A few operators inside the XSeg models have no CUDA kernel in onnxruntime and always run on the CPU; that is inside a CUDA session and is not a fallback of the node.
-- **TensorRT** builds an engine per model on first use and caches it in `<models folder>/trt_cache`. On the test machine the first execution took about 3.5 minutes; with the cache in place a fresh start took 9 seconds. Its output is close to, but not bit-identical with, CUDA.
+- **TensorRT** is not shipped with the node: it needs a TensorRT install that onnxruntime can find on the system path. It was tested with TensorRT 10.13.3 under onnxruntime-gpu 1.23.2. It builds an engine per model on first use and caches it in `<models folder>/trt_cache`. On the test machine the first execution took about 3.5 minutes; with the cache in place a fresh start took 9 seconds. Engines are tied to the TensorRT version and GPU, so they are rebuilt on another machine. Its output is close to, but not bit-identical with, CUDA.
 - **The API pauses while models load.** ComfyUI's HTTP server does not answer while onnxruntime creates a session. That is a few seconds on CUDA the first time each model is used, and minutes for a first TensorRT build, so API clients need a generous timeout on their first call.
 - **Models stay loaded.** ONNX sessions are created once per execution provider and kept for the life of the ComfyUI process. Their VRAM is held by onnxruntime, outside ComfyUI's model manager, so "unload models" in ComfyUI does not free it; restart ComfyUI to release it. Switching `execution_provider` loads a second set of sessions next to the first.
 - **Images stay on the CPU.** ComfyUI hands the node CPU tensors; each frame is converted to 8-bit once, run through the pipeline, and written back once into a preallocated output batch. The only GPU transfers are onnxruntime's own model inputs and outputs.
@@ -110,7 +110,7 @@ If a file is missing, the node stops with an error that names the file, the fold
 
 ## Validation and performance
 
-The node was run through the ComfyUI API and compared with the same pipeline run standalone, outside ComfyUI. Measured on an RTX 5090 with ComfyUI 0.44, onnxruntime-gpu 1.23.2 and PyTorch 2.14 (CUDA 13), on 1.6-megapixel targets with one face:
+The node was run through the ComfyUI API and compared with the same pipeline run standalone, outside ComfyUI. Measured on an RTX 5090 with ComfyUI 0.44, onnxruntime-gpu 1.23.2, TensorRT 10.13.3 and PyTorch 2.14 (CUDA 13), on 1.6-megapixel targets with one face:
 
 | Check | Result |
 |---|---|
